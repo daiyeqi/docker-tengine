@@ -1,36 +1,38 @@
-FROM alpine:3
-LABEL maintainer="Dai Yeqi <daiyeqi@nichijou.com>"
 
-ARG TONGSUO_VERSION=8.5.0-pre1
-ARG TENGINE_VERSION=3.1.0
+ARG TENGINE_VERSION=3.2.0
+ARG TONGSUO_VERSION=8.5.0
 
-COPY patches/0001-tengine-3.1.0-fix-unterminated-string-initialization.patch /tmp/patches/
+FROM alpine:3 AS builder
+
+ARG TENGINE_VERSION
+ARG TONGSUO_VERSION
 
 RUN set -eux \
-    && addgroup -g 101 -S nginx \
-    && adduser -S -D -H -u 101 -h /var/cache/nginx -s /sbin/nologin -G nginx -g nginx nginx \
-    && apkArch="$(cat /etc/apk/arch)" \
+    && apk add --no-cache \
+        curl ca-certificates gcc musl-dev linux-headers make perl pcre2-dev zlib-dev zstd-dev zstd-static
+
+WORKDIR /usr/src
+
+RUN set -eux \
+    && curl -fsSL --retry 3 -o "tongsuo.tar.gz" https://github.com/Tongsuo-Project/Tongsuo/archive/refs/tags/$TONGSUO_VERSION.tar.gz && tar -zxf "tongsuo.tar.gz" \
+    && curl -fsSL --retry 3 -o "tengine.tar.gz" https://github.com/alibaba/tengine/archive/refs/tags/$TENGINE_VERSION.tar.gz && tar -zxf "tengine.tar.gz"
+
+WORKDIR /usr/src/tengine-${TENGINE_VERSION}
+
+RUN set -eux \
+    && apkArch="$(apk --print-arch)" \
     && case "$apkArch" in \
-         x86_64) \
-           tongsuo_opt="-march=native no-rc5 no-zlib no-ssl3 no-ssl3-method enable-cms no-capieng no-rdrand enable-ec_sm2p_64_gcc_128 enable-zlib enable-ntls --api=1.1.1"; \
+         x86_64|aarch64) \
+           tongsuo_opt="no-rc5 no-ssl3 no-ssl3-method enable-cms no-capieng no-rdrand no-shared no-tests enable-zlib enable-ec_nistp_64_gcc_128 enable-ec_sm2p_64_gcc_128 enable-ntls --api=1.1.1"; \
            ;; \
-         aarch64) \
-           tongsuo_opt="no-rc5 no-zlib no-ssl3 no-ssl3-method enable-cms no-capieng no-rdrand enable-ec_sm2p_64_gcc_128 enable-zlib enable-ntls --api=1.1.1"; \
+         armv7|armhf) \
+           tongsuo_opt="linux-armv4 no-rc5 no-ssl3 no-ssl3-method enable-cms no-capieng no-rdrand no-shared no-tests enable-zlib enable-ntls --api=1.1.1"; \
            ;; \
-         armv7) \
-           tongsuo_opt="no-rc5 no-zlib no-ssl3 no-ssl3-method enable-cms no-capieng no-rdrand enable-zlib enable-ntls --api=1.1.1"; \
+         *) \
+           echo "Unsupported architecture: $apkArch" >&2; \
+           exit 1; \
            ;; \
        esac \
-    && apk add --no-cache --virtual .build-deps \
-            curl gcc libc-dev make pcre2-dev perl zlib-dev patch linux-headers bash \
-    && apk add --no-cache pcre2 zlib ca-certificates \
-    && export TEMP_HOME="$(mktemp -d)" && cd "$TEMP_HOME" \
-    && curl -L -o "$TEMP_HOME/tongsuo.tar.gz" https://github.com/Tongsuo-Project/Tongsuo/archive/refs/tags/$TONGSUO_VERSION.tar.gz && tar -zxf "$TEMP_HOME/tongsuo.tar.gz" \
-    && curl -L -o "$TEMP_HOME/tengine.tar.gz" https://github.com/alibaba/tengine/archive/refs/tags/$TENGINE_VERSION.tar.gz && tar -zxf "$TEMP_HOME/tengine.tar.gz" \
-    && cd "$TEMP_HOME/tengine-$TENGINE_VERSION/" \
-    && patch --dry-run -p1 < /tmp/patches/0001-tengine-3.1.0-fix-unterminated-string-initialization.patch \
-    && patch -p1 < /tmp/patches/0001-tengine-3.1.0-fix-unterminated-string-initialization.patch \
-    && mkdir -p /var/log/nginx /var/lib/nginx /run && chown nginx:nginx /var/lib/nginx \
     && ./configure \
         --prefix=/etc/nginx \
         --sbin-path=/usr/sbin/nginx \
@@ -38,48 +40,93 @@ RUN set -eux \
         --conf-path=/etc/nginx/nginx.conf \
         --error-log-path=/var/log/nginx/error.log \
         --http-log-path=/var/log/nginx/access.log \
-        --http-client-body-temp-path=/var/lib/nginx/body \
-        --http-fastcgi-temp-path=/var/lib/nginx/fastcgi \
-        --http-proxy-temp-path=/var/lib/nginx/proxy \
-        --http-scgi-temp-path=/var/lib/nginx/scgi \
-        --http-uwsgi-temp-path=/var/lib/nginx/uwsgi \
-        --user=nginx \
-        --group=nginx \
         --pid-path=/run/nginx.pid \
         --lock-path=/run/nginx.lock \
+        --http-client-body-temp-path=/var/lib/nginx/body \
+        --http-proxy-temp-path=/var/lib/nginx/proxy \
+        --http-fastcgi-temp-path=/var/lib/nginx/fastcgi \
+        --http-uwsgi-temp-path=/var/lib/nginx/uwsgi \
+        --http-scgi-temp-path=/var/lib/nginx/scgi \
+        --user=nginx \
+        --group=nginx \
         --with-compat \
-        --with-pcre-jit \
-        --with-http_ssl_module \
-        --with-http_stub_status_module \
-        --with-http_realip_module \
-        --with-http_auth_request_module \
-        --with-http_v2_module \
-        --with-http_slice_module \
+        --with-file-aio \
         --with-threads \
         --with-http_addition_module \
+        --with-http_auth_request_module \
+        --with-http_dav_module \
+        --with-http_flv_module \
         --with-http_gunzip_module \
         --with-http_gzip_static_module \
         --with-http_mp4_module \
         --with-http_random_index_module \
+        --with-http_realip_module \
         --with-http_secure_link_module \
+        --with-http_slice_module \
+        --with-http_ssl_module \
+        --with-http_stub_status_module \
         --with-http_sub_module \
+        --with-http_v2_module \
+        --with-mail \
+        --with-mail_ssl_module \
+        --with-stream \
         --with-stream_realip_module \
         --with-stream_ssl_module \
-        --with-stream_sni \
         --with-stream_ssl_preread_module \
-        --with-stream=dynamic \
+        --with-pcre-jit \
+        --with-stream_sni \
         --add-module=./modules/ngx_tongsuo_ntls \
-        --with-openssl="$TEMP_HOME/Tongsuo-$TONGSUO_VERSION" \
+        --add-module=./modules/ngx_http_upstream_check_module \
+        --add-module=./modules/ngx_http_reqstat_module \
+        --add-module=./modules/ngx_http_sysguard_module \
+        --add-module=./modules/ngx_http_concat_module \
+        --add-module=./modules/ngx_zstd \
+        --with-openssl="/usr/src/Tongsuo-${TONGSUO_VERSION}" \
         --with-openssl-opt="$tongsuo_opt" \
-    && make -j"$(nproc)" && make install \
-    && rm -rf "$TEMP_HOME" \
-    && apk del --no-network .build-deps && rm -rf /var/cache/apk/* \
-    && echo "Container for $(uname -m) CPU architecture." > /opt/architecture \
+    && make -j"$(nproc)" \
+    && make install DESTDIR=/out \
+    && mkdir -p /out/usr/share/nginx \
+    && mv /out/etc/nginx/html /out/usr/share/nginx/
+
+FROM alpine:3
+
+ARG TENGINE_VERSION
+ARG TONGSUO_VERSION
+
+ENV NGINX_ENTRYPOINT_QUIET_LOGS=1
+
+LABEL org.opencontainers.image.title="docker-tengine" \
+      org.opencontainers.image.version="v${TENGINE_VERSION}-tongsuo.${TONGSUO_VERSION}" \
+      org.opencontainers.image.authors="Dai Yeqi <daiyeqi@nichijou.com>" \
+      org.opencontainers.image.source="https://github.com/daiyeqi/docker-tengine" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN set -eux \
+    && addgroup -S -g 101 nginx \
+    && adduser -S -D -H -u 101 -G nginx -h /nonexistent -s /sbin/nologin -g "nginx user" nginx \
+    && apk add --no-cache \
+        ca-certificates pcre2 zlib zstd-libs gettext-envsubst musl-utils
+
+COPY --from=builder /out/ /
+
+COPY conf/nginx.conf /etc/nginx/nginx.conf
+COPY conf/conf.d/default.conf /etc/nginx/conf.d/default.conf
+
+COPY --chmod=755 docker-entrypoint/docker-entrypoint.sh /
+COPY --chmod=755 docker-entrypoint/15-local-resolvers.envsh /docker-entrypoint.d/
+COPY --chmod=755 docker-entrypoint/20-envsubst-on-templates.sh /docker-entrypoint.d/
+COPY --chmod=755 docker-entrypoint/30-tune-worker-processes.sh /docker-entrypoint.d/
+
+RUN set -eux \
+    && mkdir -p /var/log/nginx /var/lib/nginx /run /usr/lib/nginx/modules \
+    && chown nginx:nginx /var/lib/nginx \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
     && ln -sf /dev/stderr /var/log/nginx/error.log
+
+ENTRYPOINT ["/docker-entrypoint.sh"]
 
 EXPOSE 80
 
 STOPSIGNAL SIGQUIT
 
-CMD ["/usr/sbin/nginx", "-g", "daemon off;"]
+CMD ["nginx", "-g", "daemon off;"]
